@@ -27,7 +27,7 @@ def main() -> int:
 
     app = QGuiApplication([sys.argv[0]])
     app.setOrganizationName("CourseDesign")
-    app.setApplicationName("SecureTransfer")
+    app.setApplicationName("CipherDrop")
     app.setApplicationDisplayName("CipherDrop · 混合加密安全传输")
     QQuickStyle.setStyle("Material")
     data_dir = args.data_dir or Path(

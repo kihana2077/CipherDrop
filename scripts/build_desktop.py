@@ -18,6 +18,58 @@ import shiboken6
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
+UNUSED_QML_PATHS = (
+    "QtTest",
+    "QtQuick/Controls/FluentWinUI3",
+    "QtQuick/Controls/iOS",
+    "QtQuick/Controls/macOS",
+    "QtQuick/Controls/Imagine",
+    "QtQuick/Controls/Fusion",
+    "QtQuick/Controls/Universal",
+    "QtQuick/Controls/designer",
+    "QtQuick/NativeStyle",
+    "QtQuick/VirtualKeyboard",
+    "QtQuick/Particles",
+    "QtQuick/Shapes",
+    "QtQuick/Effects",
+    "QtQuick/Timeline",
+    "QtQuick/VectorImage",
+    "QtQuick/Pdf",
+    "QtQuick/tooling",
+    "QtQuick/LocalStorage",
+)
+KEEP_IMAGEFORMATS = {"libqsvg.dylib"}
+KEEP_PLATFORMS = {"libqcocoa.dylib", "libqoffscreen.dylib"}
+
+
+def prune_qt_runtime(qt_dir: Path) -> None:
+    """仅保留 Material/Basic/Dialogs/Layouts/Svg/Cocoa 所需运行时，剔除冗余皮肤、插件与开发元数据。"""
+    qml_dir = qt_dir / "qml"
+    for rel in UNUSED_QML_PATHS:
+        target = qml_dir / rel
+        if target.is_dir():
+            shutil.rmtree(target)
+        elif target.exists():
+            target.unlink()
+    for meta in qml_dir.rglob("*.qmltypes"):
+        meta.unlink()
+
+    plugins_dir = qt_dir / "plugins"
+    for folder, keep in (("imageformats", KEEP_IMAGEFORMATS), ("platforms", KEEP_PLATFORMS)):
+        sub = plugins_dir / folder
+        if sub.is_dir():
+            for item in sub.iterdir():
+                if item.name not in keep:
+                    item.unlink()
+    for unused_dir in ("styles", "tls", "translations"):
+        p = plugins_dir / unused_dir
+        if p.is_dir():
+            shutil.rmtree(p)
+    translations_dir = qt_dir / "translations"
+    if translations_dir.is_dir():
+        shutil.rmtree(translations_dir)
+
+
 def unavailable_plugins(qt_dir: Path) -> list[Path]:
     """找出 Essentials 中引用了 Addons 框架的可选插件。"""
     plugins = (*qt_dir.joinpath("qml").rglob("*.dylib"),
@@ -37,12 +89,12 @@ def build(output: Path) -> Path:
     deploy = Path(sys.executable).with_name("pyside6-deploy")
     if not deploy.is_file():
         raise FileNotFoundError("请在安装了 requirements-gui.txt 的虚拟环境中运行")
-    target = output / "SecureTransfer.app"
+    target = output / "CipherDrop.app"
     if target.exists():
         raise FileExistsError(f"应用包已存在，请用 --output 指定另一目录（{target}）")
 
     # 部署工具会递归复制项目数据，只把程序和 QML 放入构建目录。
-    with TemporaryDirectory(prefix="secure-transfer-build-") as tmp:
+    with TemporaryDirectory(prefix="cipherdrop-build-") as tmp:
         workspace = Path(tmp).resolve()
         project = workspace / "project"
         bundles = workspace / "bundles"
@@ -59,6 +111,7 @@ def build(output: Path) -> Path:
             shutil.copytree(Path(package.__file__).parent, runtime / package.__name__, symlinks=True,
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         qt_dir = runtime / "PySide6" / "Qt"
+        prune_qt_runtime(qt_dir)
         for plugin in unavailable_plugins(qt_dir):
             plugin.unlink()
         env = os.environ.copy()
@@ -77,7 +130,7 @@ def build(output: Path) -> Path:
             env[variable] = f"{env.get(variable, '')} -isysroot {sdk}".strip()
         spec_path = project / "pysidedeploy.spec"
         subprocess.run(
-            [deploy, "gui_main.py", "--init", "--force", "--name", "SecureTransfer",
+            [deploy, "gui_main.py", "--init", "--force", "--name", "CipherDrop",
              "--mode", "standalone"],
             cwd=project, env=env, check=True,
         )
@@ -85,17 +138,18 @@ def build(output: Path) -> Path:
         config.read(spec_path)
         config["app"]["exec_directory"] = str(bundles)
         config["qt"]["qml_files"] = "qml/Main.qml"
-        # Essentials 没有附加模块的插件，只打包已安装的桌面插件。
+        # 仅保留运行 QML + Material + SVG 必需的桌面插件（不打包 Widgets 样式和 Qt TLS 插件）。
         plugins_dir = qt_dir / "plugins"
-        desktop_plugins = ("platforms", "imageformats", "iconengines", "styles")
+        desktop_plugins = ("platforms", "imageformats", "iconengines")
         config["qt"]["plugins"] = ",".join(
             name for name in desktop_plugins if (plugins_dir / name).is_dir()
         )
         config["nuitka"]["macos.permissions"] = "NSLocalNetworkUsageDescription:用于发现同一内网中的接收端并传输文件"
         config["nuitka"]["extra_args"] += (
-            " --macos-app-name=SecureTransfer --disable-ccache"
+            " --macos-app-name=CipherDrop --disable-ccache"
             f" --macos-target-arch={platform.machine()}"
-            " --noinclude-qt-plugins=platforminputcontexts"
+            " --noinclude-qt-plugins=platforminputcontexts,tls,styles"
+            " --nofollow-import-to=PySide6.QtWidgets,PySide6.QtOpenGLWidgets,PySide6.QtTest,PySide6.QtSql,PySide6.QtPrintSupport"
             " --include-module=PySide6.QtSvg"
             " --include-data-dir=qml/icons=qml/icons"
         )

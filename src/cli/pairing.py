@@ -10,11 +10,12 @@ from pathlib import Path
 from threading import Event, Thread
 
 from ..core.trust import SessionTrust
-from ..transport.client import TransferRejected, close_session, prepare_file, submit_file
+from ..transport.client import TransferRejected, close_session, prepare_file_stream, submit_file_stream
 from ..core.crypto import FileCipher, key_fingerprint, load_private_key, load_public_key
 from ..core.history import TransferHistory
 from ..core.pairing import PAIR_HOST, PAIR_PORT, PAIR_TIMEOUT, pair_receiver, pair_sender
-from ..core.protocol import TRANSFER_PATH
+from ..core.protocol import STREAM_TRANSFER_PATH, TRANSFER_PATH
+from ..core.stream import DEFAULT_STREAM_MAX_FILE_SIZE, MAX_STREAM_FILE_SIZE
 from ..transport.server import create_server
 
 
@@ -60,8 +61,9 @@ def run_receiver(args: argparse.Namespace) -> None:
     with create_server(
         args.host, args.port, private_key=private_key, trust=trust,
         history=history, output_dir=args.output,
+        max_file_size=args.max_mib * 1024 * 1024,
     ) as server:
-        print(f"监听 http://{args.host}:{args.port}{TRANSFER_PATH}", flush=True)
+        print(f"监听 http://{args.host}:{args.port}{TRANSFER_PATH} & {STREAM_TRANSFER_PATH}", flush=True)
         print(f"接收目录 {args.output.resolve()}", flush=True)
         if not args.pair and args.command != "pair-receive":
             server.serve_forever()
@@ -107,14 +109,14 @@ def run_sender(args: argparse.Namespace) -> None:
                 break
             try:
                 if action == "send" and argument:
-                    last_request = prepare_file(
+                    last_request = prepare_file_stream(
                         Path(argument), args.receiver_public_key, args.sender_private_key,
                         session_id=session_id, cipher=args.cipher,
                     )
                 elif action != "retry" or last_request is None:
                     print("请输入 send 文件路径、retry 或 quit。", flush=True)
                     continue
-                transfer_id = submit_file(last_request, host=args.host, port=args.transfer_port)
+                transfer_id = submit_file_stream(last_request, host=args.host, port=args.transfer_port)
                 print(json.dumps({"transfer_id": transfer_id}), flush=True)
             except TransferRejected as exc:
                 print(f"失败：{exc}", flush=True)
@@ -153,6 +155,10 @@ def add_pairing_commands(
     receiver.add_argument("--pair-port", type=int, default=PAIR_PORT, help="本机配对端口")
     receiver.add_argument("--idle-timeout", type=int, default=600, help="会话空闲时限，单位为秒")
     receiver.add_argument("--timeout", type=int, default=PAIR_TIMEOUT, help="配对时限，单位为秒")
+    receiver.add_argument(
+        "--max-mib", type=int, default=DEFAULT_STREAM_MAX_FILE_SIZE // (1024 * 1024),
+        help=f"单文件接收上限（MiB，1-{MAX_STREAM_FILE_SIZE // (1024 * 1024)}）",
+    )
     receiver.set_defaults(action=run_receiver)
 
     sender = commands.add_parser("pair-send", help="配对后进入交互发送，退出时撤销会话")

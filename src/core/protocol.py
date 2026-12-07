@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 
-TRANSFER_PATH = "/transfer"  # 接收加密包的 POST 路径
+TRANSFER_PATH = "/transfer"  # 接收单包加密包的 POST 路径
+STREAM_TRANSFER_PATH = "/transfer/stream"  # 接收分块流式二进制加密流的 POST 路径
 CLOSE_PATH = "/session/close"  # 认证并结束发送会话
 SIGNATURE_HEADER = "X-Transfer-Signature"  # Base64 编码的 RSA-PSS 签名
 SESSION_HEADER = "X-Transfer-Session"  # 只用于查找密钥，验签后核对请求体中的会话编号

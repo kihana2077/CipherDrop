@@ -5,10 +5,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from ..core.crypto import MAX_FILE_SIZE
+from ..core.stream import DEFAULT_STREAM_MAX_FILE_SIZE, MAX_STREAM_FILE_SIZE
 
 MIB = 1024 * 1024
-MAX_RECEIVE_MIB = MAX_FILE_SIZE // MIB
+DEFAULT_RECEIVE_MIB = DEFAULT_STREAM_MAX_FILE_SIZE // MIB
+MAX_RECEIVE_MIB = MAX_STREAM_FILE_SIZE // MIB
 
 
 @dataclass(frozen=True)
@@ -19,7 +20,7 @@ class DesktopSettings:
     pair_port: int = 8766
     pair_timeout: int = 120
     idle_timeout: int = 600
-    max_receive_mib: int = MAX_RECEIVE_MIB
+    max_receive_mib: int = DEFAULT_RECEIVE_MIB
     discovery: bool = True
 
     def validate(self) -> None:

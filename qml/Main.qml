@@ -1417,7 +1417,7 @@ ApplicationWindow {
                                     font.weight: Font.DemiBold
                                 }
                                 Item { Layout.fillWidth: true }
-                                Chip { text: "单文件上限 10 MiB" }
+                                Chip { text: "分块流式 AEAD · 最高 1 GiB" }
                             }
 
                             Rectangle {
@@ -1641,10 +1641,24 @@ ApplicationWindow {
                                 }
                             }
 
-                            ProgressBar {
+                            ColumnLayout {
                                 Layout.fillWidth: true
                                 visible: ui.senderBusy
-                                indeterminate: true
+                                spacing: 4
+                                ProgressBar {
+                                    Layout.fillWidth: true
+                                    indeterminate: ui.sendProgress <= 0
+                                    from: 0.0
+                                    to: 1.0
+                                    value: ui.sendProgress
+                                }
+                                Text {
+                                    visible: ui.sendProgressText.length > 0
+                                    text: ui.sendProgressText
+                                    color: window.inkMuted
+                                    font.family: window.monoFont
+                                    font.pixelSize: 11
+                                }
                             }
 
                             RowLayout {

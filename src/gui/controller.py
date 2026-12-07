@@ -14,7 +14,7 @@ from PySide6.QtGui import QDesktopServices, QGuiApplication
 from .settings import MAX_RECEIVE_MIB, MIB, DesktopSettings
 from ..transport.discovery import DISCOVERY_PORT, MULTICAST_GROUP, LanDiscovery, is_local_target, local_addresses
 from ..core.trust import SessionTrust
-from ..transport.client import TransferRejected, close_session, prepare_file, submit_file
+from ..transport.client import TransferRejected, close_session, prepare_file_stream, submit_file_stream
 from ..core.crypto import (
     FILE_CIPHER_LABELS,
     FileCipher,
@@ -144,6 +144,8 @@ class TransferController(QObject):
             "fileName": "",
             "filePath": "",
             "fileSize": "",
+            "sendProgress": 0.0,
+            "sendProgressText": "",
             "transferId": "",
             "canRetry": False,
             "lastSendFailed": False,
@@ -771,28 +773,53 @@ class TransferController(QObject):
         self._apply_updates({
             "senderBusy": True,
             "transferId": "",
+            "sendProgress": 0.0,
+            "sendProgressText": "正在准备流式加密…",
             "lastSendFailed": False,
-            "senderStatus": "正在重发原签名请求…" if retry else f"正在使用 {FILE_CIPHER_LABELS[cipher]} 加密并发送…",
+            "senderStatus": "正在重发原签名流式请求…" if retry else f"正在使用 {FILE_CIPHER_LABELS[cipher]} 分块加密并发送…",
         })
 
         def send():
+            last_report = 0.0
+
+            def on_progress(sent: int, total: int) -> None:
+                nonlocal last_report
+                now = time.monotonic()
+                if total <= 0:
+                    self._post(sendProgress=1.0, sendProgressText="0 B / 0 B · 100%")
+                    return
+                if sent < total and now - last_report < 0.05:
+                    return
+                last_report = now
+                ratio = min(1.0, sent / total)
+                self._post(
+                    sendProgress=ratio,
+                    sendProgressText=f"{_format_size(sent)} / {_format_size(total)} · {int(ratio * 100)}%",
+                )
+
             try:
                 if not retry:
                     self._last_request = None
-                    self._last_request = prepare_file(
+                    self._last_request = prepare_file_stream(
                         path, self._session_receiver_key, self._sender_private_key, session_id=self._session,
                         cipher=cipher, sender_passphrase=self._key_passphrase,
                     )
-                transfer_id = submit_file(self._last_request, host=host, port=port)
+                transfer_id = submit_file_stream(
+                    self._last_request, host=host, port=port, on_progress=on_progress,
+                )
                 self._post(
                     transferId=transfer_id,
-                    senderStatus="已收到原请求的去重回执。" if retry else "文件已安全加密送达并落盘。",
+                    sendProgress=1.0,
+                    sendProgressText="",
+                    senderStatus="已收到原请求的去重回执。" if retry else "文件已分块加密送达并通过完整性校验。",
                     canRetry=True,
                     lastSendFailed=False,
                     toast=("文件发送成功", "success"),
                 )
             except (OSError, ValueError, http.client.HTTPException) as exc:
                 self._post(
+                    sendProgress=0.0,
+                    sendProgressText="",
                     senderStatus=str(exc),
                     canRetry=self._last_request is not None,
                     lastSendFailed=self._last_request is not None,

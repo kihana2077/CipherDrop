@@ -14,13 +14,20 @@ if not __package__:
 
 from .pairing import add_pairing_commands
 from ..transport.client import send_file
-from ..core.crypto import FileCipher, generate_key_pair, key_fingerprint, load_public_key
+from ..core.crypto import (
+    FileCipher,
+    KeyPassphraseError,
+    generate_key_pair,
+    key_fingerprint,
+    load_public_key,
+)
 from ..core.history import TransferHistory
 
 
 DEFAULT_HOST = "127.0.0.1"  # 默认文件传输地址
 PORT = 8765  # 默认文件传输端口
-DATA_DIR = Path(__file__).resolve().parents[2] / "data"
+_IS_PACKAGED = getattr(sys, "frozen", False) or "__compiled__" in globals()
+DATA_DIR = (Path.cwd() / "cipherdrop-data") if _IS_PACKAGED else (Path(__file__).resolve().parents[2] / "data")
 RECEIVER_KEY_DIR = DATA_DIR / "keys" / "receiver"
 SENDER_KEY_DIR = DATA_DIR / "keys" / "sender"
 HISTORY_DB = DATA_DIR / "keys" / "transfer_history.sqlite3"  # 设备记录与去重日志
@@ -88,7 +95,7 @@ def main() -> None:
         parser.exit(1, "失败：等待操作超时\n")
     except KeyboardInterrupt:
         parser.exit(1, "已取消操作\n")
-    except (OSError, ValueError, http.client.HTTPException, sqlite3.Error) as exc:
+    except (OSError, ValueError, KeyPassphraseError, http.client.HTTPException, sqlite3.Error) as exc:
         parser.exit(1, f"失败：{exc}\n")
 
 

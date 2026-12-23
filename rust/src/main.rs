@@ -37,6 +37,17 @@ fn fail(a: &App, msg: &str) {
     a.set_failed(true);
     a.set_status(msg.into())
 }
+fn units(n: u64) -> String {
+    if n >= 1073741824 {
+        format!("{:.2} GiB", n as f64 / 1073741824.)
+    } else if n >= 1048576 {
+        format!("{:.2} MiB", n as f64 / 1048576.)
+    } else if n >= 1024 {
+        format!("{:.1} KiB", n as f64 / 1024.)
+    } else {
+        format!("{n} B")
+    }
+}
 fn queue_view(a: &App, paths: &[PathBuf]) {
     let mut total = 0;
     let rows = paths
@@ -45,21 +56,14 @@ fn queue_view(a: &App, paths: &[PathBuf]) {
             let n = p.metadata().map(|m| m.len()).unwrap_or_default();
             total += n;
             format!(
-                "{}    ·    {:.2} MiB",
+                "{}    ·    {}",
                 p.file_name().unwrap_or_default().to_string_lossy(),
-                n as f64 / 1048576.
+                units(n)
             )
         })
         .collect();
     a.set_queue(model(rows));
-    a.set_file_label(
-        format!(
-            "{} 个文件    ·    {:.2} MiB",
-            paths.len(),
-            total as f64 / 1048576.
-        )
-        .into(),
-    );
+    a.set_file_label(format!("{} 个文件    ·    {}", paths.len(), units(total)).into());
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Preferences {
@@ -192,6 +196,21 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     let a = app.as_weak();
     let running = task.clone();
+    app.on_toggle_pause(move || {
+        let a = a.unwrap();
+        if let Some(t) = running.borrow().as_ref() {
+            let paused = !a.get_paused();
+            t.control.pause(paused);
+            a.set_paused(paused);
+            if paused {
+                a.set_status("已暂停 · 保持连接，点击继续传输".into());
+            } else {
+                a.set_status("正在继续传输…".into());
+            }
+        }
+    });
+    let a = app.as_weak();
+    let running = task.clone();
     app.on_cancel(move || {
         let a = a.unwrap();
         a.set_code("".into());
@@ -258,7 +277,10 @@ fn main() -> Result<(), slint::PlatformError> {
         };
         a.set_results(model(vec![]));
         a.set_reviewing(false);
-        let control = Arc::new(Control::default());
+        let resume = a.get_resumable();
+        let control = Arc::new(Control::with_resume(resume));
+        a.set_can_pause(false);
+        a.set_paused(false);
         let (answer, rx) = mpsc::channel();
         *running.borrow_mut() = Some(Task {
             control: control.clone(),
@@ -292,6 +314,10 @@ fn main() -> Result<(), slint::PlatformError> {
         thread::spawn(move || {
             let mut start = Instant::now();
             let mut previous = None;
+            let mut baseline = 0;
+            let mut last_tick = Instant::now();
+            let mut resumed = 0;
+            let mut last_speed = String::new();
             let result = job.run_with_device(
                 control,
                 mode,
@@ -308,6 +334,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     Ok(trust)
                 },
                 |event| match event {
+                    Event::Preparing => {
+                        let _ = w.upgrade_in_event_loop(|a| {
+                            a.set_can_pause(false);
+                            a.set_status("正在核对续传位置和已有文件内容…".into());
+                        });
+                    }
                     Event::Complete(path) => {
                         let missed = remember && history::record(&path, send).is_err();
                         let _ = w.upgrade_in_event_loop(move |a| {
@@ -334,11 +366,27 @@ fn main() -> Result<(), slint::PlatformError> {
                         });
                     }
                     Event::Progress { index, done, size } => {
-                        if previous != Some(index) {
+                        let new_file = previous != Some(index);
+                        if new_file {
                             previous = Some(index);
                             start = Instant::now();
+                            baseline = done;
+                            last_speed.clear();
+                            resumed = if resume { done } else { 0 };
+                        }
+                        if !new_file
+                            && done < size
+                            && last_tick.elapsed() < Duration::from_millis(100)
+                        {
+                            return;
                         }
                         let elapsed = start.elapsed().as_secs_f64();
+                        let delta = done.saturating_sub(baseline);
+                        if elapsed >= 0.8 {
+                            baseline = done;
+                            start = Instant::now();
+                        }
+                        last_tick = Instant::now();
                         let current = if size == 0 {
                             1.
                         } else {
@@ -349,19 +397,30 @@ fn main() -> Result<(), slint::PlatformError> {
                         } else {
                             current
                         };
-                        let speed = if elapsed > 0.15 {
-                            format!("   ·   {:.1} MiB/s", done as f64 / 1048576. / elapsed)
-                        } else {
-                            String::new()
-                        };
+                        if elapsed > 0.15 {
+                            last_speed =
+                                format!("   ·   {:.1} MiB/s", delta as f64 / 1048576. / elapsed);
+                        }
+                        let speed = last_speed.clone();
                         let label = if send {
                             format!("第 {} / {count} 个", index + 1)
                         } else {
                             format!("第 {} 个", index + 1)
                         };
                         let _ = w.upgrade_in_event_loop(move |a| {
+                            if a.get_paused() {
+                                return;
+                            }
+                            a.set_can_pause(send && resume && done < size);
+                            let offset = if resumed > 0 {
+                                format!(" · 续传自 {}", units(resumed as u64))
+                            } else {
+                                String::new()
+                            };
                             a.set_progress(fraction);
-                            a.set_status(format!("{label}   {:.0}%{speed}", current * 100.).into());
+                            a.set_status(
+                                format!("{label}   {:.1}%{speed}{offset}", current * 100.).into(),
+                            );
                         });
                     }
                 },
@@ -369,6 +428,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = state.upgrade_in_event_loop(move |a| {
                 a.set_code("".into());
                 a.set_busy(false);
+                a.set_paused(false);
+                a.set_can_pause(false);
                 match result {
                     Ok(msg) => {
                         a.set_status(msg.into());
@@ -376,7 +437,16 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     Err(_) if done.cancelled() => {
                         a.set_status(
-                            format!("已取消，已完成 {} 个文件", a.get_results().row_count()).into(),
+                            format!(
+                                "已停止，已完成 {} 个文件{}",
+                                a.get_results().row_count(),
+                                if resume {
+                                    "。重连后选择相同文件和接收目录即可续传。"
+                                } else {
+                                    ""
+                                }
+                            )
+                            .into(),
                         );
                         a.set_progress(0.)
                     }

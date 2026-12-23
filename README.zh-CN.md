@@ -5,7 +5,7 @@
   <a href="README.md">English</a> · <strong>简体中文</strong>
 </p>
 
-[Windows Rust v0.4](rust/README.md) 支持设备身份和可信设备免码重连。与下方 Python 版互传时，请选择临时模式。
+[Windows Rust v0.5](rust/README.md) 支持大文件、暂停、断点续传与可信设备重连。与下方 Python 版互传时，请关闭续传并选择临时模式。
 
 ## 特性
 

@@ -5,7 +5,7 @@
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-[Rust v0.4 for Windows](rust/README.md) supports optional device identities and trusted reconnection. Use temporary mode to transfer files with the Python version below.
+[Rust v0.5 for Windows](rust/README.md) supports resumable transfers and optional trusted devices. Turn off resume and use temporary mode to transfer files with the Python version below.
 
 ## Features
 

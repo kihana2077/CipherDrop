@@ -1,10 +1,14 @@
 use anyhow::{Result, ensure};
 use cipherdrop::{Control, Event, Job, Transfer};
 fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args_os().collect();
+    let mut args: Vec<_> = std::env::args_os().collect();
+    let resume = args.get(1).is_some_and(|x| x == "--resume");
+    if resume {
+        args.remove(1);
+    }
     ensure!(
         args.len() >= 4 && (args[1] == "send" || args[1] == "receive"),
-        "drop-cli send|receive IPv4 PATH [PATH ...] [chacha]"
+        "drop-cli [--resume] send|receive IPv4 PATH [PATH ...] [chacha]"
     );
     let chacha = args.len() > 4
         && args
@@ -23,7 +27,7 @@ fn main() -> Result<()> {
         chacha,
     };
     let result = job.run(
-        std::sync::Arc::new(Control::default()),
+        std::sync::Arc::new(Control::with_resume(resume)),
         |code| {
             println!("CODE {code}");
             eprintln!("核对另一端的六位码，确认一致后输入该码继续");

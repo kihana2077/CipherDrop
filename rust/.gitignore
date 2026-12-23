@@ -5,3 +5,4 @@
 *.key
 /settings.json
 /history.json
+*.part\n

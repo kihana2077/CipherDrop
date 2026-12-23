@@ -14,8 +14,10 @@ use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+mod resume;
+pub(crate) use resume::send as send_resumable;
 const INFO: &str = "cipherdrop/stream/v5";
-const LIMIT: usize = 100 * 1024 * 1024;
+pub(crate) const LIMIT: usize = 100 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
@@ -36,7 +38,8 @@ fn now() -> Result<i64> {
 }
 fn valid(name: &str) -> bool {
     let stem = name.split('.').next().unwrap().trim().to_ascii_uppercase();
-    (1..=255).contains(&name.len())
+    !name.to_ascii_lowercase().starts_with(".cipherdrop-")
+        && (1..=255).contains(&name.len())
         && !name.ends_with([' ', '.'])
         && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
         && !name.chars().any(char::is_control)
@@ -49,6 +52,13 @@ fn valid(name: &str) -> bool {
             && stem.ends_with(char::is_numeric))
 }
 impl Header {
+    fn info(&self) -> &'static str {
+        if self.version == 6 {
+            "cipherdrop/stream/v6"
+        } else {
+            INFO
+        }
+    }
     fn count(&self) -> usize {
         self.file_size.div_ceil(self.chunk_size).max(1)
     }
@@ -60,7 +70,7 @@ impl Header {
         ensure!(salt.len() == 16 && key.len() == 32);
         let mut out = [0; 56];
         hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), key)
-            .expand(INFO.as_bytes(), &mut out)
+            .expand(self.info().as_bytes(), &mut out)
             .unwrap();
         Ok(out)
     }
@@ -83,14 +93,15 @@ impl Header {
                 *n ^= b
             }
             format!(
-                "{INFO}|chunk|{}|{}|{i}|{}",
+                "{}|chunk|{}|{}|{i}|{}",
+                self.info(),
                 self.request_id,
                 self.cipher,
                 u8::from(i + 1 == self.count())
             )
         } else {
             nonce.copy_from_slice(&m[44..]);
-            format!("{INFO}|name|{}|{}", self.request_id, self.cipher)
+            format!("{}|name|{}|{}", self.info(), self.request_id, self.cipher)
         };
         if sending {
             let mut tag = [0; 16];
@@ -128,21 +139,13 @@ fn header<'a>(h: &[httparse::Header<'a>], key: &str) -> Result<&'a str> {
     ensure!(it.next().is_none());
     Ok(std::str::from_utf8(b)?)
 }
-pub fn send(
-    mut socket: TcpStream,
+fn prepare(
     s: &Session,
-    path: &Path,
+    size: usize,
     chacha: bool,
-    mut progress: impl FnMut(usize, usize),
-) -> Result<String> {
-    let mut f = File::open(path)?;
-    let size = usize::try_from(f.metadata()?.len())?;
-    ensure!(size <= LIMIT, "文件超过 100 MiB");
-    let name = path
-        .file_name()
-        .and_then(|x| x.to_str())
-        .context("文件名无效")?;
-    ensure!(valid(name), "文件名无效");
+    version: u8,
+    metadata: &[u8],
+) -> Result<(Header, [u8; 56])> {
     let key = random::<32>()?;
     let mut wrap = Encrypter::new(&s.peer)?;
     wrap.set_rsa_padding(Padding::PKCS1_OAEP)?;
@@ -151,7 +154,7 @@ pub fn send(
     let mut wrapped = vec![0; s.peer.size()];
     let n = wrap.encrypt(&key, &mut wrapped)?;
     let mut h = Header {
-        version: 5,
+        version,
         action: "send_stream".into(),
         session_id: s.id.clone(),
         request_id: hex::encode(random::<16>()?),
@@ -169,7 +172,25 @@ pub fn send(
         encrypted_filename: String::new(),
     };
     let m = h.material(&key)?;
-    h.encrypted_filename = enc(h.crypt(&m, None, name.as_bytes(), true)?);
+    h.encrypted_filename = enc(h.crypt(&m, None, metadata, true)?);
+    Ok((h, m))
+}
+pub fn send(
+    mut socket: TcpStream,
+    s: &Session,
+    path: &Path,
+    chacha: bool,
+    mut progress: impl FnMut(usize, usize),
+) -> Result<String> {
+    let mut f = File::open(path)?;
+    let size = usize::try_from(f.metadata()?.len())?;
+    ensure!(size <= LIMIT, "文件超过 100 MiB");
+    let name = path
+        .file_name()
+        .and_then(|x| x.to_str())
+        .context("文件名无效")?;
+    ensure!(valid(name), "文件名无效");
+    let (h, m) = prepare(s, size, chacha, 5, name.as_bytes())?;
     let raw = serde_json::to_vec(&h)?;
     write!(
         socket,
@@ -180,8 +201,9 @@ pub fn send(
         enc(sign(&s.own, &raw)?)
     )?;
     frame(&mut socket, &raw)?;
+    let mut buf = vec![0; h.chunk_size.min(size)];
     for i in 0..h.count() {
-        let mut buf = vec![0; h.chunk_size.min(size - i * h.chunk_size)];
+        buf.truncate(h.chunk_size.min(size - i * h.chunk_size));
         f.read_exact(&mut buf)?;
         frame(&mut socket, &h.crypt(&m, Some(i), &buf, true)?)?;
         progress(i * h.chunk_size + buf.len(), size);
@@ -265,14 +287,41 @@ pub struct Batch {
     ids: std::collections::HashSet<String>,
     bytes: usize,
 }
+fn material(h: &Header, s: &Session) -> Result<[u8; 56]> {
+    let mut unwrap = Decrypter::new(&s.own)?;
+    unwrap.set_rsa_padding(Padding::PKCS1_OAEP)?;
+    unwrap.set_rsa_oaep_md(MessageDigest::sha256())?;
+    unwrap.set_rsa_mgf1_md(MessageDigest::sha256())?;
+    let mut key = vec![0; s.own.size()];
+    let n = unwrap.decrypt(&dec(&h.encrypted_key)?, &mut key)?;
+    let m = h.material(&key[..n])?;
+    Ok(m)
+}
+#[cfg(test)]
 pub fn receive(
+    socket: TcpStream,
+    s: &Session,
+    dir: &Path,
+    batch: &mut Batch,
+    progress: impl FnMut(usize, usize),
+) -> Result<Option<PathBuf>> {
+    receive_with(socket, s, dir, batch, &crate::Control::default(), progress)
+}
+pub fn receive_with(
     mut socket: TcpStream,
     s: &Session,
     dir: &Path,
     batch: &mut Batch,
+    control: &crate::Control,
     mut progress: impl FnMut(usize, usize),
 ) -> Result<Option<PathBuf>> {
-    let mut r = BufReader::new(&mut socket);
+    let mut magic = [0; 4];
+    socket.read_exact(&mut magic)?;
+    if &magic == b"CDR6" {
+        ensure!(control.resumable, "请在接收端开启续传模式");
+        return resume::receive(socket, s, dir, batch, control, progress).map(Some);
+    }
+    let mut r = BufReader::new((&magic[..]).chain(&mut socket));
     let b = http(&mut r)?;
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut req = httparse::Request::new(&mut headers);
@@ -301,6 +350,7 @@ pub fn receive(
         )?;
         return Ok(None);
     }
+    ensure!(!control.resumable, "发送方未开启续传，请统一两端的续传设置");
     ensure!(kind == "application/octet-stream");
     let raw = read_frame(&mut r, 16384)?;
     verify(&s.peer, &raw, &sig)?;
@@ -317,7 +367,8 @@ pub fn receive(
         "重复或无效的请求编号"
     );
     ensure!(
-        batch.ids.len() <= crate::MAX_FILES && h.file_size <= crate::MAX_BYTES - batch.bytes,
+        batch.ids.len() <= crate::MAX_FILES
+            && h.file_size <= crate::COMPAT_BYTES.saturating_sub(batch.bytes),
         "超出单次配对限额"
     );
     batch.bytes += h.file_size;
@@ -327,13 +378,7 @@ pub fn receive(
             && length == h.wire(raw.len()),
         "文件长度异常或超过 100 MiB"
     );
-    let mut unwrap = Decrypter::new(&s.own)?;
-    unwrap.set_rsa_padding(Padding::PKCS1_OAEP)?;
-    unwrap.set_rsa_oaep_md(MessageDigest::sha256())?;
-    unwrap.set_rsa_mgf1_md(MessageDigest::sha256())?;
-    let mut key = vec![0; s.own.size()];
-    let n = unwrap.decrypt(&dec(&h.encrypted_key)?, &mut key)?;
-    let m = h.material(&key[..n])?;
+    let m = material(&h, s)?;
     let name = String::from_utf8(h.crypt(&m, None, &dec(&h.encrypted_filename)?, false)?)?;
     ensure!(valid(&name), "无法保存该文件名");
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
@@ -431,3 +476,5 @@ mod tests {
         assert_eq!(h.wire(100), 124);
     }
 }
+#[cfg(test)]
+mod resume_tests;

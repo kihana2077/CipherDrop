@@ -16,10 +16,21 @@ use std::{
 #[derive(Default)]
 pub struct Control {
     stopped: AtomicBool,
+    pub resumable: bool,
+    paused: AtomicBool,
     socket: Mutex<Option<TcpStream>>,
     pub listening: AtomicBool,
 }
 impl Control {
+    pub fn with_resume(enabled: bool) -> Self {
+        Self {
+            resumable: enabled,
+            ..Self::default()
+        }
+    }
+    pub fn pause(&self, value: bool) {
+        self.paused.store(value, Ordering::Relaxed)
+    }
     pub fn cancel(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         if let Some(s) = self.socket.lock().unwrap().as_ref() {
@@ -71,8 +82,15 @@ impl Control {
     }
 }
 pub const MAX_FILES: usize = 100;
-pub const MAX_BYTES: usize = 1024 * 1024 * 1024;
+pub const COMPAT_BYTES: usize = 1024 * 1024 * 1024;
+pub const MAX_FILE: usize = 16 * COMPAT_BYTES;
+pub const MAX_BYTES: usize = 64 * COMPAT_BYTES;
 
+fn add_size(total: u64, n: u64) -> Result<u64> {
+    ensure!(n <= MAX_FILE as u64, "单文件超过 16 GiB");
+    ensure!(total <= MAX_BYTES as u64 - n, "总大小不能超过 64 GiB");
+    Ok(total + n)
+}
 pub fn validate(paths: &[PathBuf]) -> Result<u64> {
     ensure!(
         !paths.is_empty() && paths.len() <= MAX_FILES,
@@ -83,14 +101,9 @@ pub fn validate(paths: &[PathBuf]) -> Result<u64> {
         let meta = p
             .metadata()
             .with_context(|| format!("无法读取 {}", p.display()))?;
-        ensure!(
-            meta.is_file() && meta.len() <= 104857600,
-            "{} 不是普通文件或超过 100 MiB",
-            p.display()
-        );
-        sum += meta.len();
+        ensure!(meta.is_file(), "{} 不是普通文件", p.display());
+        sum = add_size(sum, meta.len())?;
     }
-    ensure!(sum <= MAX_BYTES as u64, "总大小不能超过 1 GiB");
     Ok(sum)
 }
 pub enum Transfer {
@@ -98,6 +111,7 @@ pub enum Transfer {
     Receive(PathBuf),
 }
 pub enum Event {
+    Preparing,
     Progress {
         index: usize,
         done: usize,
@@ -141,7 +155,16 @@ impl Job {
         let connect =
             |port| TcpStream::connect_timeout(&(self.ip, port).into(), Duration::from_secs(6));
         let (pair_socket, listener) = if let Transfer::Send(paths) = &self.transfer {
-            validate(paths)?;
+            let total = validate(paths)?;
+            if !c.resumable {
+                ensure!(
+                    total <= COMPAT_BYTES as u64
+                        && paths
+                            .iter()
+                            .all(|p| p.metadata().is_ok_and(|m| m.len() <= stream::LIMIT as u64)),
+                    "兼容模式限单文件 100 MiB、每批 1 GiB，请在两端开启续传"
+                );
+            }
             (
                 connect(8766).context("连接失败，请确认对方已开启接收")?,
                 None,
@@ -191,10 +214,17 @@ impl Job {
                         return Ok(format!("已接收 {index} 个文件，等待超时，已断开"));
                     };
                     let socket = c.track(connection, 30)?;
-                    let next =
-                        stream::receive(socket, &session, &dir, &mut batch, |done, size| {
-                            notify(Event::Progress { index, done, size })
-                        })?;
+                    if c.resumable && index == 0 {
+                        notify(Event::Preparing);
+                    }
+                    let next = stream::receive_with(
+                        socket,
+                        &session,
+                        &dir,
+                        &mut batch,
+                        &c,
+                        |done, size| notify(Event::Progress { index, done, size }),
+                    )?;
                     c.socket.lock().unwrap().take();
                     match next {
                         Some(path) => {
@@ -209,13 +239,16 @@ impl Job {
             Transfer::Send(paths) => {
                 for (index, path) in paths.iter().enumerate() {
                     c.check()?;
-                    stream::send(
-                        c.track(connect(8765)?, 30)?,
-                        &session,
-                        path,
-                        self.chacha,
-                        |done, size| notify(Event::Progress { index, done, size }),
-                    )
+                    let socket = c.track(connect(8765)?, 30)?;
+                    if c.resumable {
+                        notify(Event::Preparing);
+                    }
+                    let progress = |done, size| notify(Event::Progress { index, done, size });
+                    if c.resumable {
+                        stream::send_resumable(socket, &session, path, self.chacha, &c, progress)
+                    } else {
+                        stream::send(socket, &session, path, self.chacha, progress).map(|_| ())
+                    }
                     .with_context(|| format!("第 {} 个文件传输失败", index + 1))?;
                     notify(Event::Complete(path.clone()));
                     c.socket.lock().unwrap().take();
@@ -313,10 +346,10 @@ mod tests {
         let p = tmp.path().to_owned();
         assert!(validate(&[]).is_err());
         assert!(validate(&vec![p.clone(); MAX_FILES + 1]).is_err());
-        tmp.as_file().set_len(104857600)?;
-        assert!(validate(&vec![p.clone(); 11]).is_err());
-        tmp.as_file().set_len(104857601)?;
-        assert!(validate(&[p]).is_err());
+        let max = MAX_FILE as u64;
+        assert!(add_size(0, max + 1).is_err());
+        assert_eq!(add_size(3 * max, max)?, MAX_BYTES as u64);
+        assert!(add_size(4 * max, 1).is_err());
         Ok(())
     }
 

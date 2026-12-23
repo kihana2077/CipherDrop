@@ -1,0 +1,244 @@
+import { ComboBox, Palette, ListView } from "std-widgets.slint";
+component Action inherits Rectangle {
+    in property <string> label;
+    in property <color> ink: #fff;
+    in property <color> fill: #385be8;
+    in property <bool> active: true;
+    callback pressed();
+    min-height: 38px;
+    border-radius: 10px;
+    opacity: active ? 1 : 0.76;
+    background: tap.pressed ? fill.darker(14%) : tap.has-hover && active ? fill.darker(6%) : fill;
+    animate background { duration: 130ms; }
+    Text { text: root.label; color: root.ink; font-size: 14px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+    tap := TouchArea { enabled: root.active; mouse-cursor: pointer; clicked => { root.pressed(); } }
+}
+export component App inherits Window {
+    title: "CipherDrop";
+    icon: @image-url("../icons/shield_lock.svg");
+    min-width: 640px; min-height: 676px; preferred-width: 710px; preferred-height: 730px;
+    default-font-family: "Microsoft YaHei UI";
+    in-out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    in-out property <int> page;
+    out property <bool> sending: page == 0;
+    in-out property <bool> hovering;
+    in-out property <bool> remember;
+    in property <[string]> history;
+    in property <[bool]> directions;
+    in property <string> history-error;
+    private property <bool> deleting;
+    callback clear-history();
+    callback refresh-history();
+    callback choose-folder();
+    in-out property <bool> busy;
+    in-out property <bool> scanning;
+    in-out property <bool> chacha;
+    in-out property <bool> failed;
+    in-out property <string> status;
+    in-out property <string> code;
+    in-out property <string> target;
+    in-out property <string> file-label;
+    in property <[string]> queue;
+    in property <[string]> results;
+    in-out property <bool> reviewing;
+    callback remove-file(int);
+    callback clear-files();
+    in-out property <string> folder;
+    in-out property <float> progress;
+    in property <[string]> addresses;
+    in property <[string]> devices;
+    in-out property <int> network: 0;
+    callback finished(); callback pick();
+    callback start();
+    callback cancel();
+    callback confirm();
+    callback scan();
+    property <color> ink: dark ? #f4f7ff : #17233d;
+    property <color> muted: dark ? #acbad1 : #586981;
+    property <color> paper: dark ? #1c263b : #ffffff;
+    property <color> accent: dark ? #9db7ff : #3456d4;
+    property <color> soft: dark ? #283854 : #edf2ff;
+    property <color> line: dark ? #34425c : #dce4f0;
+    background: dark ? #10192a : #f4f7fc;
+    VerticalLayout {
+        padding: 30px; spacing: 18px;
+        HorizontalLayout {
+            height: 44px; spacing: 12px;
+            Rectangle { width: 44px; background: #385be8; border-radius: 14px;
+                Image { source: @image-url("../icons/shield_lock.svg"); width: 26px; height: 26px; colorize: #fff; }
+            }
+            Text { text: "CipherDrop"; font-size: 23px; font-weight: 800; color: root.ink; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+            Action { width: 84px; fill: root.paper; ink: root.muted; label: root.dark ? "浅色模式" : "深色模式"; pressed => { root.dark = !root.dark; } }
+        }
+        HorizontalLayout {
+            height: 44px; spacing: 8px;
+            for tab[i] in ["发送文件", "接收文件", "传输历史", "设置"]: Action {
+                label: tab; active: !root.busy && !root.scanning;
+                fill: root.page == i ? root.ink : root.paper;
+                ink: root.page == i ? root.paper : root.muted;
+                pressed => { root.page = i; root.deleting = false; root.reviewing = false; root.hovering = false;
+                    root.status = ""; root.progress = 0; if i == 2 { root.refresh-history(); } }
+            }
+        }
+        if root.page < 2: Rectangle {
+            background: root.paper; border-color: root.line; border-width: 1px; border-radius: 19px;
+            VerticalLayout {
+                padding: 23px; spacing: 15px;
+                HorizontalLayout {
+                    height: 38px; spacing: 10px;
+                    Image { source: @image-url("../icons/devices.svg"); width: 21px; colorize: root.accent; }
+                    Text { text: "本机地址"; font-size: 15px; color: root.ink; vertical-alignment: center; }
+                    if root.busy: Text { width: 182px; text: root.addresses[root.network]; color: root.muted; vertical-alignment: center; }
+                    if !root.busy: ComboBox { width: 182px; model: root.addresses; current-index <=> root.network; enabled: !root.busy && !root.scanning; }
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.sending: Action { width: 164px; fill: root.soft; ink: root.accent; active: !root.busy;
+                        label: root.chacha ? "ChaCha20-Poly1305" : "AES-256-GCM";
+                        pressed => { root.chacha = !root.chacha; }
+                    }
+                }
+                if root.sending: HorizontalLayout {
+                    height: 44px; spacing: 10px;
+                    Rectangle { background: root.background; border-color: input.has-focus ? root.accent : root.line; border-width: 1px; border-radius: 10px;
+                        if input.text == "": Text { x: 14px; text: "输入接收端 IPv4 地址"; color: root.muted; font-size: 14px; vertical-alignment: center; }
+                        input := TextInput { x: 14px; width: parent.width - 28px; height: 100%; text <=> root.target; color: root.ink; font-size: 16px; single-line: true; enabled: !root.busy; vertical-alignment: center; }
+                    }
+                    if root.devices.length > 0: ComboBox { width: 160px; model: root.devices; enabled: !root.busy; selected(v) => { root.target = v; } }
+                    Action { width: 106px; fill: root.soft; ink: root.accent; active: !root.busy && !root.scanning;
+                        label: root.scanning ? "搜索中…" : "发现设备"; pressed => { root.scan(); }
+                    }
+                }
+                if !root.sending: Text { height: 44px; text: "将本机地址告诉发送方，开始接收后请在两分钟内连接。"; color: root.muted; font-size: 14px; vertical-alignment: center; }
+                if !root.reviewing && (!root.sending || root.queue.length == 0): Rectangle {
+                    min-height: 124px; vertical-stretch: 1;
+                    border-radius: 14px; background: choose.has-hover && !root.busy ? root.soft.darker(4%) : root.soft;
+                    VerticalLayout { alignment: center; spacing: 7px; padding: 12px;
+                        Image { source: root.sending ? @image-url("../icons/upload.svg") : @image-url("../icons/folder_open.svg"); height: 32px; colorize: root.accent; }
+                        Text { text: root.sending ? "拖放文件到窗口，或点击选择" : "选择保存位置"; overflow: elide; color: root.ink; font-size: 17px; font-weight: 600; horizontal-alignment: center; }
+                        Text { text: root.sending ? "单个文件 ≤ 100 MiB    ·    每批最多 100 个，共 1 GiB" : root.folder; overflow: elide; color: root.muted; font-size: 13px; horizontal-alignment: center; }
+                    }
+                    choose := TouchArea { enabled: !root.busy; mouse-cursor: pointer; clicked => { root.pick(); } }
+                }
+                if root.reviewing || (root.sending && root.queue.length > 0): Rectangle {
+                    min-height: 134px; vertical-stretch: 1; background: root.background; border-radius: 14px;
+                    VerticalLayout {
+                        spacing: 6px; padding: 10px;
+                        HorizontalLayout { height: 38px; spacing: 8px;
+                            Text { text: root.reviewing ? "本次已完成  ·  " + root.results.length : root.file-label;
+                                font-size: 14px; font-weight: 600; color: root.ink; vertical-alignment: center; overflow: elide; }
+                            if !root.reviewing && !root.busy: Action { label: "添加文件"; width: 88px; fill: root.soft; ink: root.accent; pressed => { root.pick(); } }
+                            if !root.reviewing && !root.busy: Action { label: "清空"; width: 60px; fill: root.paper; ink: root.muted; pressed => { root.clear-files(); } }
+                            if root.reviewing && !root.busy: Action { label: root.sending ? "返回队列" : "返回接收"; width: 94px; fill: root.soft; ink: root.accent; pressed => { root.reviewing = false; } }
+                        }
+                        ListView {
+                            for row[i] in (root.reviewing ? root.results : root.queue): Rectangle {
+                                height: 42px; border-radius: 7px; background: mod(i,2) == 0 ? root.paper : transparent;
+                                HorizontalLayout { padding-left: 9px; padding-right: 8px; spacing: 10px;
+                                    Text { text: root.reviewing ? "✓" : i + 1; color: root.reviewing ? #16a085 : root.muted; width: 26px; font-weight: 600; vertical-alignment: center; }
+                                    Text { text: row; font-size: 14px; color: root.ink; overflow: elide; vertical-alignment: center; }
+                                    if !root.reviewing && !root.busy: Action { label: "移除"; fill: transparent; ink: root.muted; width: 51px; pressed => { root.remove-file(i); } }
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    height: 48px; spacing: 12px;
+                    if root.results.length > 0 && root.code == "" && !root.reviewing: Action { label: "已完成 " + root.results.length; width: 96px; fill: root.soft; ink: root.accent; active: !root.busy; pressed => { root.reviewing = true; } }
+                    if root.code != "": Text { text: root.code; color: root.accent; font-weight: 700; font-size: 26px; letter-spacing: 3px; vertical-alignment: center; }
+                    Text { text: root.status == "" ? (root.sending ? "请先在另一台设备上开启接收。" : "接收前请核对双方的六位配对码。") : root.status;
+                        color: root.failed && root.status != "" ? (root.dark ? #ffaaaa : #b53636) : root.muted;
+                        font-size: 14px; wrap: word-wrap; overflow: elide; vertical-alignment: center; }
+                }
+                Rectangle { height: 5px; border-radius: 3px; background: root.soft;
+                    Rectangle { x: 0; width: parent.width * root.progress; background: #18b192; border-radius: 3px; animate width { duration: 100ms; } }
+                }
+                HorizontalLayout {
+                    height: 48px; spacing: 12px;
+                    if root.busy: Action { label: "取消"; fill: root.soft; ink: root.ink; pressed => {root.cancel();} }
+                    if root.code != "": Action { label: "两端配对码一致，继续"; pressed => {root.confirm();} }
+                    if !root.busy && root.reviewing: Action { label: root.sending ? (root.queue.length > 0 ? "查看未发送文件" : "选择下一批文件") : "返回接收"; pressed => { root.reviewing = false; if root.sending && root.queue.length == 0 { root.pick(); } } }
+                    if !root.busy && !root.reviewing: Action { label: root.sending ? (root.queue.length > 0 ? "配对并发送  ·  " + root.queue.length + " 个文件" : "配对并发送") : "开始接收"; active: !root.scanning; pressed => {root.start();} }
+                }
+            }
+        }
+        if root.page == 2: Rectangle {
+            background: root.paper; border-color: root.line; border-width: 1px; border-radius: 19px;
+            VerticalLayout {
+                padding: 24px; spacing: 16px;
+                HorizontalLayout { height: 40px; spacing: 8px;
+                    Text { text: root.deleting ? "清空本机记录？文件将保留" : "传输历史  ·  " + root.history.length;
+                        color: root.ink; font-size: 18px; font-weight: 700; vertical-alignment: center; }
+                    if root.deleting: Action { width: 72px; label: "取消"; fill: root.soft; ink: root.accent; pressed => { root.deleting = false; } }
+                    if root.history.length > 0 || root.history-error != "": Action {
+                        width: 96px; label: root.deleting ? "确认清空" : "清空记录"; fill: root.deleting ? #bf3549 : root.background; ink: root.deleting ? #fff : root.muted;
+                        pressed => { if root.deleting { root.clear-history(); root.deleting = false; } else { root.deleting = true; } }
+                    }
+                }
+                Text { text: root.history-error != "" ? root.history-error : (root.remember ? "仅保留最近 100 条成功记录，按完成时间倒序显示。" : "记录已关闭。可以在设置中开启，已有记录会保留。");
+                    color: root.muted; font-size: 13px; wrap: word-wrap; }
+                if root.history.length == 0: Rectangle {
+                    background: root.background; border-radius: 14px;
+                    VerticalLayout { alignment: center; spacing: 14px;
+                        Image { source: @image-url("../icons/file.svg"); height: 40px; colorize: root.accent; }
+                        Text { text: "暂无传输记录"; color: root.ink; font-weight: 600; font-size: 17px; horizontal-alignment: center; }
+                        if !root.remember: HorizontalLayout { alignment: center;
+                            Action { width: 134px; label: "前往设置"; pressed => { root.page = 3; } }
+                        }
+                    }
+                }
+                if root.history.length > 0: ListView {
+                    for row[i] in root.history: Rectangle {
+                        height: 54px; background: mod(i,2) == 0 ? root.background : transparent; border-radius: 10px;
+                        HorizontalLayout { padding-left: 14px; padding-right: 14px; spacing: 10px;
+                            Image { width: 20px; source: root.directions[i] ? @image-url("../icons/upload.svg") : @image-url("../icons/download.svg");
+                                colorize: root.directions[i] ? root.accent : #18ab8e; }
+                            Text { width: 46px; text: root.directions[i] ? "发送" : "接收"; color: root.muted; font-size: 14px; vertical-alignment: center; }
+                            Text { text: row; overflow: elide; color: root.ink; font-size: 14px; vertical-alignment: center; }
+                        }
+                    }
+                }
+            }
+        }
+        if root.page == 3: Rectangle {
+            background: root.paper; border-color: root.line; border-width: 1px; border-radius: 19px;
+            VerticalLayout { padding: 24px; spacing: 14px;
+                Text { text: "偏好设置"; color: root.ink; font-size: 19px; font-weight: 700; height: 32px; }
+                for item[i] in ["外观主题", "发送加密算法", "接收文件夹", "本机传输历史"]: Rectangle {
+                    min-height: 76px; background: root.background; border-radius: 12px;
+                    HorizontalLayout { padding: 14px; spacing: 12px;
+                        VerticalLayout { alignment: center; spacing: 6px;
+                            Text { text: item; color: root.ink; font-size: 15px; font-weight: 600; }
+                            Text { text: i == 0 ? "切换浅色或深色界面" : i == 1 ? "用于下一批发送的文件" : i == 2 ? root.folder : "在本机保存文件名、方向、大小和时间";
+                                color: root.muted; font-size: 13px; overflow: elide; }
+                        }
+                        VerticalLayout { alignment: center;
+                            Action { width: 164px; height: 40px;
+                                label: i == 0 ? (root.dark ? "深色" : "浅色") : i == 1 ? (root.chacha ? "ChaCha20-Poly1305" : "AES-256-GCM") : i == 2 ? "更改文件夹" : root.remember ? "已开启" : "已关闭";
+                                fill: i == 3 && root.remember ? #137963 : root.soft; ink: i == 3 && root.remember ? #fff : root.accent;
+                                pressed => {
+                                    if i == 0 { root.dark = !root.dark; }
+                                    else if i == 1 { root.chacha = !root.chacha; }
+                                    else if i == 2 { root.choose-folder(); }
+                                    else { root.remember = !root.remember; }
+                                }
+                            }
+                        }
+                    }
+                }
+                Text { text: "退出时保存设置。关闭历史记录后，可在传输历史页清空已有记录。"; color: root.muted; font-size: 13px; wrap: word-wrap; }
+            }
+        }
+        Text { height: 20px; text: root.history-error != "" && root.page < 2 ? root.history-error : "局域网直连    ·    双端确认    ·    批量传输"; overflow: elide; color: root.muted; font-size: 13px; horizontal-alignment: center; }
+    }
+    if root.hovering: Rectangle {
+        x: 18px; y: 18px; width: parent.width - 36px; height: parent.height - 36px;
+        background: root.soft; border-color: root.accent; border-width: 2px; border-radius: 20px;
+        VerticalLayout { alignment: center; spacing: 15px;
+            Image { source: @image-url("../icons/upload.svg"); height: 54px; colorize: root.accent; }
+            Text { text: "松开即可加入发送队列"; font-size: 22px; font-weight: 700; color: root.ink; horizontal-alignment: center; }
+            Text { text: "仅支持文件，确认配对后才会发送"; font-size: 14px; color: root.muted; horizontal-alignment: center; }
+        }
+    }
+}

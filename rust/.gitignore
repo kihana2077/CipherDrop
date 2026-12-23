@@ -1,2 +1,7 @@
 /target/
 /dist/
+*.dpapi
+*.pem
+*.key
+/settings.json
+/history.json

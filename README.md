@@ -5,6 +5,8 @@
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
+[Rust v0.4 for Windows](rust/README.md) supports optional device identities and trusted reconnection. Use temporary mode to transfer files with the Python version below.
+
 ## Features
 
 - **Zero setup** — Discover devices on your LAN via multicast, compare a six-digit pairing code, and send files directly. No account or central server required.

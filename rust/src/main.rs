@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod devices;
 mod files;
 mod history;
 mod lan;
@@ -25,7 +26,7 @@ fn model(items: Vec<String>) -> ModelRc<SharedString> {
 }
 struct Task {
     control: Arc<Control>,
-    answer: mpsc::Sender<()>,
+    answer: mpsc::Sender<bool>,
 }
 impl Drop for Task {
     fn drop(&mut self) {
@@ -86,6 +87,7 @@ impl Preferences {
 }
 fn main() -> Result<(), slint::PlatformError> {
     let app = App::new()?;
+    devices::install(&app);
     let networks = Rc::new(lan::addresses());
     app.set_addresses(model(
         networks.iter().map(|(ip, _)| ip.to_string()).collect(),
@@ -196,17 +198,17 @@ fn main() -> Result<(), slint::PlatformError> {
         a.set_status("正在取消…".into());
         if let Some(t) = running.borrow_mut().as_mut() {
             t.control.cancel();
-            let _ = t.answer.send(());
+            let _ = t.answer.send(false);
         }
     });
     let a = app.as_weak();
     let running = task.clone();
-    app.on_confirm(move || {
+    app.on_confirm(move |trust| {
         let a = a.unwrap();
         a.set_code("".into());
         a.set_status("已确认，等待对方完成配对…".into());
         if let Some(t) = running.borrow().as_ref() {
-            let _ = t.answer.send(());
+            let _ = t.answer.send(trust);
         }
     });
     let pending = file.clone();
@@ -230,6 +232,13 @@ fn main() -> Result<(), slint::PlatformError> {
             ip
         } else {
             local
+        };
+        let mode = match devices::mode(&a) {
+            Ok(m) => m,
+            Err(e) => {
+                fail(&a, &e.to_string());
+                return;
+            }
         };
         let remember = a.get_remember();
         let count = file.borrow().len();
@@ -283,17 +292,20 @@ fn main() -> Result<(), slint::PlatformError> {
         thread::spawn(move || {
             let mut start = Instant::now();
             let mut previous = None;
-            let result = job.run(
+            let result = job.run_with_device(
                 control,
-                |code| {
+                mode,
+                |prompt| {
                     let _ = w.upgrade_in_event_loop(move |a| {
-                        a.set_code(code.into());
+                        a.set_code(prompt.code.into());
+                        a.set_remote_id(prompt.fingerprint.unwrap_or_default().into());
                         a.set_status("请核对另一台设备上的配对码，不一致请取消。".into());
                     });
-                    rx.recv_timeout(Duration::from_secs(120))
+                    let trust = rx
+                        .recv_timeout(Duration::from_secs(120))
                         .map_err(|_| anyhow::anyhow!("配对确认超时"))?;
                     anyhow::ensure!(!done.cancelled(), "已取消");
-                    Ok(())
+                    Ok(trust)
                 },
                 |event| match event {
                     Event::Complete(path) => {
@@ -382,6 +394,9 @@ fn main() -> Result<(), slint::PlatformError> {
     app.on_finished(move || {
         running.borrow_mut().take();
         let a = a.unwrap();
+        if a.get_persistent() {
+            devices::refresh(&a);
+        }
         let n = a.get_results().row_count();
         if a.get_sending() && n > 0 {
             let mut paths = pending.borrow_mut();

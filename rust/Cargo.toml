@@ -1,6 +1,6 @@
 [package]
 name = "cipherdrop"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 default-run = "cipherdrop"
 
@@ -21,6 +21,9 @@ rfd = {version="0.15",default-features=false}
 socket2 = "0.6"
 if-addrs = "0.14"
 httparse = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = {version="0.61.2",features=["Win32_Foundation","Win32_Security_Cryptography"]}
 
 [profile.dev]
 debug = 0

@@ -16,7 +16,7 @@ component Action inherits Rectangle {
 export component App inherits Window {
     title: "CipherDrop";
     icon: @image-url("../icons/shield_lock.svg");
-    min-width: 640px; min-height: 676px; preferred-width: 710px; preferred-height: 730px;
+    min-width: 640px; min-height: 720px; preferred-width: 710px; preferred-height: 776px;
     default-font-family: "Microsoft YaHei UI";
     in-out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
@@ -52,7 +52,20 @@ export component App inherits Window {
     callback finished(); callback pick();
     callback start();
     callback cancel();
-    callback confirm();
+    callback confirm(bool);
+    in-out property <bool> persistent;
+    in-out property <bool> generating;
+    in property <[string]> trusted;
+    in-out property <string> local-id;
+    in-out property <string> remote-id;
+    in-out property <string> pin;
+    in-out property <string> device-note;
+    private property <int> pending: -1;
+    pure callback pretty-id(string, bool) -> string;
+    callback refresh-devices();
+    callback generate();
+    callback select-peer(int);
+    callback forget(int);
     callback scan();
     property <color> ink: dark ? #f4f7ff : #17233d;
     property <color> muted: dark ? #acbad1 : #586981;
@@ -74,11 +87,11 @@ export component App inherits Window {
         }
         HorizontalLayout {
             height: 44px; spacing: 8px;
-            for tab[i] in ["发送文件", "接收文件", "传输历史", "设置"]: Action {
-                label: tab; active: !root.busy && !root.scanning;
+            for tab[i] in ["发送文件", "接收文件", "传输历史", "设置", "设备"]: Action {
+                label: tab; active: !root.busy && !root.scanning && !root.generating;
                 fill: root.page == i ? root.ink : root.paper;
                 ink: root.page == i ? root.paper : root.muted;
-                pressed => { root.page = i; root.deleting = false; root.reviewing = false; root.hovering = false;
+                pressed => { root.page = i; root.pending = -1; if i == 4 { root.refresh-devices(); } root.deleting = false; root.reviewing = false; root.hovering = false;
                     root.status = ""; root.progress = 0; if i == 2 { root.refresh-history(); } }
             }
         }
@@ -98,6 +111,21 @@ export component App inherits Window {
                         pressed => { root.chacha = !root.chacha; }
                     }
                 }
+                if root.code == "": HorizontalLayout {
+                    height: 38px; spacing: 10px;
+                    Action { width: 118px; label: root.persistent ? "设备模式" : "临时模式"; fill: root.soft; ink: root.accent; active: !root.busy && !root.scanning;
+                        pressed => {
+                            if root.local-id == "" { root.page = 4; root.refresh-devices(); }
+                            else { root.persistent = !root.persistent; root.pin = ""; root.status = ""; }
+                        }
+                    }
+                    Text { text: !root.persistent ? "每批核对六位码，兼容 Python 版" : !root.sending ? "已互信设备可免码连接，其他设备仍需核对" : root.pin == "" ? "首次连接请核对配对码，重连请先选设备" : "已选  ·  " + root.pretty-id(root.pin,true);
+                        color: root.muted; font-size: 13px; vertical-alignment: center; overflow: elide; }
+                    if root.sending && root.persistent: Action { width: 90px; label: root.pin == "" ? "选设备" : "取消指定"; fill: root.background; ink: root.ink; active: !root.busy && !root.scanning;
+                        pressed => { if root.pin != "" {root.pin = ""; root.status = "";} else {root.page = 4; root.refresh-devices();} }
+                    }
+                }
+                if root.code != "" && root.persistent: Text { height: 38px; text: root.pretty-id(root.remote-id,false); color: root.muted; font-family: "Consolas"; font-size: 13px; wrap: char-wrap; vertical-alignment: center; }
                 if root.sending: HorizontalLayout {
                     height: 44px; spacing: 10px;
                     Rectangle { background: root.background; border-color: input.has-focus ? root.accent : root.line; border-width: 1px; border-radius: 10px;
@@ -157,9 +185,10 @@ export component App inherits Window {
                 HorizontalLayout {
                     height: 48px; spacing: 12px;
                     if root.busy: Action { label: "取消"; fill: root.soft; ink: root.ink; pressed => {root.cancel();} }
-                    if root.code != "": Action { label: "两端配对码一致，继续"; pressed => {root.confirm();} }
+                    if root.code != "": Action { label: root.persistent ? "仅本次允许" : "两端配对码一致，继续"; pressed => {root.confirm(false);} }
+                    if root.code != "" && root.persistent: Action { label: "核对并信任"; pressed => {root.confirm(true);} }
                     if !root.busy && root.reviewing: Action { label: root.sending ? (root.queue.length > 0 ? "查看未发送文件" : "选择下一批文件") : "返回接收"; pressed => { root.reviewing = false; if root.sending && root.queue.length == 0 { root.pick(); } } }
-                    if !root.busy && !root.reviewing: Action { label: root.sending ? (root.queue.length > 0 ? "配对并发送  ·  " + root.queue.length + " 个文件" : "配对并发送") : "开始接收"; active: !root.scanning; pressed => {root.start();} }
+                    if !root.busy && !root.reviewing: Action { label: root.sending ? (root.queue.length > 0 ? (root.persistent && root.pin != "" ? "验证并发送  ·  " : "配对并发送  ·  ") + root.queue.length + " 个文件" : "配对并发送") : "开始接收"; active: !root.scanning; pressed => {root.start();} }
                 }
             }
         }
@@ -228,6 +257,58 @@ export component App inherits Window {
                     }
                 }
                 Text { text: "退出时保存设置。关闭历史记录后，可在传输历史页清空已有记录。"; color: root.muted; font-size: 13px; wrap: word-wrap; }
+            }
+        }
+        if root.page == 4: Rectangle {
+            background: root.paper; border-color: root.line; border-width: 1px; border-radius: 19px;
+            VerticalLayout { padding: 22px; spacing: 14px;
+                HorizontalLayout { height: 40px; spacing: 8px;
+                    Text { text: "本机身份"; font-size: 19px; font-weight: 700; color: root.ink; vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.pending == -2: Action { width: 68px; label: "取消"; ink: root.muted; fill: root.background; pressed => {root.pending = -1;} }
+                    Action { width: 134px; active: !root.generating;
+                        label: root.generating ? "正在生成…" : root.local-id == "" ? "创建设备身份" : root.pending == -2 ? "确认更换" : "更换密钥";
+                        fill: root.pending == -2 ? #b4394c : root.local-id == "" ? #385be8 : root.soft;
+                        ink: root.local-id == "" || root.pending == -2 ? #fff : root.accent;
+                        pressed => { if root.local-id != "" && root.pending != -2 { root.pending = -2; } else {root.pending = -1; root.generate();} }
+                    }
+                }
+                Rectangle { background: root.soft; border-radius: 13px; height: 91px;
+                    VerticalLayout { padding: 13px; spacing: 5px;
+                        Text { text: root.local-id == "" ? "尚未创建长期密钥" : "本机公钥指纹    ·    SHA-256"; color: root.accent; font-size: 14px; font-weight: 600; }
+                        Text { text: root.local-id == "" ? "私钥由当前 Windows 用户保护。临时模式无需创建身份。" : root.pretty-id(root.local-id,false);
+                            font-family: root.local-id == "" ? "Microsoft YaHei UI" : "Consolas"; wrap: char-wrap; color: root.ink; font-size: 14px; }
+                    }
+                }
+                Text { text: root.device-note != "" ? root.device-note : root.pending == -2 ? "更换后旧密钥无法恢复，本机信任列表将清空，双方需要重新配对。" : root.pending >= 0 ? "撤销后，下次连接需要重新核对配对码。已建立的会话不受影响。" : "首次连接时两端都选设备模式，核对六位码后选择「核对并信任」。";
+                    color: root.pending != -1 || root.device-note != "" ? (root.dark ? #ffafaf : #ae3434) : root.muted; wrap: word-wrap; font-size: 13px; }
+                HorizontalLayout { height: 38px; spacing: 10px;
+                    Text { text: "可信设备  ·  " + root.trusted.length; color: root.ink; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Action { label: "刷新"; width: 72px; fill: root.background; ink: root.muted; active: !root.generating; pressed => {root.pending = -1;root.refresh-devices();} }
+                }
+                if root.trusted.length == 0: Rectangle {
+                    background: root.background; border-radius: 13px;
+                    VerticalLayout { alignment: center; spacing: 12px;
+                        Image { source: @image-url("../icons/devices.svg"); colorize: root.accent; height: 36px; }
+                        Text { text: "暂无可信设备"; color: root.ink; font-size: 16px; font-weight: 600; horizontal-alignment: center; }
+                        Text { text: "双方互信后，可在这里选择接收设备免码重连。"; color: root.muted; font-size: 13px; horizontal-alignment: center; }
+                    }
+                }
+                if root.trusted.length > 0: ListView {
+                    for id[i] in root.trusted: Rectangle {
+                        height: 84px; border-radius: 10px; background: mod(i,2) == 0 ? root.background : root.paper;
+                        HorizontalLayout { padding: 10px; spacing: 8px;
+                            Text { text: root.pretty-id(id,false); color: root.ink; font-size: 13px; font-family: "Consolas"; vertical-alignment: center; wrap: char-wrap; }
+                            VerticalLayout {alignment: center; Action { width: 76px; label: root.pending == i ? "取消" : "选用"; active: !root.generating; ink: root.accent; fill: root.soft;
+                                pressed => { if root.pending == i {root.pending = -1;} else {root.pending = -1;root.select-peer(i);} }
+                            }}
+                            VerticalLayout {alignment: center; Action { width: 82px; label: root.pending == i ? "确认撤销" : "撤销"; active: !root.generating; ink: root.dark ? #ffafaf : #ae3434; fill: root.paper;
+                                pressed => { if root.pending == i {root.pending = -1; root.forget(i);} else {root.pending = i;} }
+                            }}
+                        }
+                    }
+                }
             }
         }
         Text { height: 20px; text: root.history-error != "" && root.page < 2 ? root.history-error : "局域网直连    ·    双端确认    ·    批量传输"; overflow: elide; color: root.muted; font-size: 13px; horizontal-alignment: center; }

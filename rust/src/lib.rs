@@ -1,3 +1,5 @@
+pub mod device;
+pub use pair::Prompt;
 mod pair;
 mod stream;
 use anyhow::{Context, Result, ensure};
@@ -113,6 +115,23 @@ impl Job {
         self,
         c: Arc<Control>,
         approve: impl FnOnce(String) -> Result<()>,
+        notify: impl FnMut(Event),
+    ) -> Result<String> {
+        self.run_with_device(
+            c,
+            None,
+            |prompt| {
+                approve(prompt.code)?;
+                Ok(false)
+            },
+            notify,
+        )
+    }
+    pub fn run_with_device(
+        self,
+        c: Arc<Control>,
+        mode: Option<device::DeviceMode>,
+        approve: impl FnOnce(Prompt) -> Result<bool>,
         mut notify: impl FnMut(Event),
     ) -> Result<String> {
         ensure!(
@@ -154,7 +173,8 @@ impl Job {
                 let _ = timeout.shutdown(Shutdown::Both);
             }
         });
-        let session = pair::pair(pairing, listener.is_none(), approve)?;
+        let session = pair::negotiate(pairing, listener.is_none(), mode.as_ref(), approve)
+            .context("配对未完成，请检查双方模式和设备身份")?;
         drop(tx);
         c.socket.lock().unwrap().take();
         c.check()?;
@@ -386,3 +406,5 @@ mod tests {
         Ok(())
     }
 }
+#[cfg(all(test, windows))]
+mod device_tests;

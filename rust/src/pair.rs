@@ -78,25 +78,95 @@ fn recv(s: &mut TcpStream, t: &str, keys: &[&str]) -> Result<Value> {
 fn put(s: &mut TcpStream, v: &Value) -> Result<()> {
     frame(s, &serde_json::to_vec(v)?)
 }
-fn commit(h: &Value, r: &Value, b: &[u8]) -> Vec<u8> {
+fn commit(context: &str, h: &Value, r: &Value, b: &[u8]) -> Vec<u8> {
     Sha256::new()
-        .chain_update(format!("{CTX}/commit/{}", json!({"hello":h,"response":r})))
+        .chain_update(format!(
+            "{context}/commit/{}",
+            json!({"hello":h,"response":r})
+        ))
         .chain_update(b)
         .finalize()
         .to_vec()
 }
+#[cfg(test)]
 pub fn pair(
-    mut s: TcpStream,
+    s: TcpStream,
     sender: bool,
     approve: impl FnOnce(String) -> Result<()>,
 ) -> Result<Session> {
-    let own = PKey::from_rsa(Rsa::generate(2048)?)?;
+    negotiate(s, sender, None, |prompt| {
+        approve(prompt.code)?;
+        Ok(false)
+    })
+}
+pub struct Prompt {
+    pub code: String,
+    pub fingerprint: Option<String>,
+}
+use crate::device::{DeviceMode, fingerprint};
+
+fn proof_message(transcript: &str, role: &str, known: bool) -> Vec<u8> {
+    format!("cipherdrop/identity/v3/{role}/{known}/{transcript}").into_bytes()
+}
+fn mutual_proof(
+    s: &mut TcpStream,
+    sender: bool,
+    transcript: &str,
+    own: &PKey<Private>,
+    peer: &PKey<Public>,
+    known: bool,
+) -> Result<bool> {
+    let (role, other) = if sender {
+        ("sender", "receiver")
+    } else {
+        ("receiver", "sender")
+    };
+    let signature = sign(own, &proof_message(transcript, role, known))?;
+    put(
+        s,
+        &json!({"type":"identity","known":known,"signature":enc(signature)}),
+    )?;
+    let proof = recv(s, "identity", &["known", "signature"])?;
+    let remote = proof["known"].as_bool().context("无效的信任状态")?;
+    verify(
+        peer,
+        &proof_message(transcript, other, remote),
+        &field(&proof, "signature", 0)?,
+    )?;
+    Ok(known && remote)
+}
+pub fn negotiate(
+    mut s: TcpStream,
+    sender: bool,
+    mode: Option<&DeviceMode>,
+    approve: impl FnOnce(Prompt) -> Result<bool>,
+) -> Result<Session> {
+    let device = mode
+        .map(|m| -> Result<_> {
+            let d = m.store.load()?.context("请先创建设备身份")?;
+            ensure!(d.id == m.local_id, "本机指纹已更改，请刷新设备页");
+            if let Some(pin) = &m.expected {
+                ensure!(d.trusted.contains(pin), "已撤销对该设备的信任")
+            }
+            Ok(d)
+        })
+        .transpose()?;
+    let version = if device.is_some() { 3 } else { 2 };
+    let context = if device.is_some() {
+        "cipherdrop/pair/v3"
+    } else {
+        CTX
+    };
+    let own = match &device {
+        Some(d) => d.key.clone(),
+        None => PKey::from_rsa(Rsa::generate(2048)?)?,
+    };
     let eph = PKey::generate_x25519()?;
     let mut local =
         json!({"ephemeral":enc(eph.raw_public_key()?),"key":enc(own.public_key_to_der()?)});
     let (hello, response, a, b) = if sender {
         local["type"] = json!("hello");
-        local["version"] = json!(2);
+        local["version"] = json!(version);
         local["session"] = json!(enc(random::<16>()?));
         put(&mut s, &local)?;
         let mut r = recv(&mut s, "challenge", &["ephemeral", "key", "commitment"])?;
@@ -105,16 +175,19 @@ pub fn pair(
         let a = random::<16>()?.to_vec();
         put(&mut s, &json!({"type":"sender_random","nonce":enc(&a)}))?;
         let b = field(&recv(&mut s, "receiver_random", &["nonce"])?, "nonce", 16)?;
-        ensure!(c == commit(&local, &r, &b), "承诺校验失败");
+        ensure!(c == commit(context, &local, &r, &b), "承诺校验失败");
         (local, r, a, b)
     } else {
         let h = recv(&mut s, "hello", &["ephemeral", "key", "session", "version"])?;
-        ensure!(h["version"] == 2);
+        ensure!(
+            h["version"] == version,
+            "两端模式不同，请同时选择临时模式或设备模式"
+        );
         field(&h, "session", 16)?;
         local["type"] = json!("challenge");
         let b = random::<16>()?.to_vec();
         let mut challenge = local.clone();
-        challenge["commitment"] = json!(enc(commit(&h, &local, &b)));
+        challenge["commitment"] = json!(enc(commit(context, &h, &local, &b)));
         put(&mut s, &challenge)?;
         let a = field(&recv(&mut s, "sender_random", &["nonce"])?, "nonce", 16)?;
         put(&mut s, &json!({"type":"receiver_random","nonce":enc(&b)}))?;
@@ -128,7 +201,7 @@ pub fn pair(
     d.set_peer(&pk)?;
     // serde_json's default map order matches Python sort_keys for the ASCII transcript.
     let transcript = format!(
-        "{CTX}/transcript/{}",
+        "{context}/transcript/{}",
         json!({"hello":hello,"response":response,"sender_random":enc(a),"receiver_random":enc(b)})
     );
     let mut secret = [0; 32];
@@ -136,7 +209,7 @@ pub fn pair(
         Some(&Sha256::digest(transcript.as_bytes())),
         &d.derive_to_vec()?,
     )
-    .expand(format!("{CTX}/session").as_bytes(), &mut secret)
+    .expand(format!("{context}/session").as_bytes(), &mut secret)
     .unwrap();
     let tag = |label: &str| {
         let mut m = Hmac::<Sha256>::new_from_slice(&secret).unwrap();
@@ -154,8 +227,27 @@ pub fn pair(
         .iter()
         .fold(0u32, |n, &x| (n * 256 + x as u32) % 1_000_000);
     let code = format!("{number:06}");
+    let mut save = false;
+    let id = fingerprint(&peer)?;
+    if let (Some(m), Some(d)) = (mode, &device) {
+        if let Some(pin) = &m.expected {
+            ensure!(pin == &id, "对方指纹与选定设备不符，已停止连接")
+        }
+        let known = d.trusted.contains(&id) && (!sender || m.expected.is_some());
+        if !mutual_proof(&mut s, sender, &transcript, &own, &peer, known)? {
+            save = approve(Prompt {
+                code,
+                fingerprint: Some(id.clone()),
+            })?;
+        }
+        m.store.confirm(d, &id, false)?;
+    } else {
+        approve(Prompt {
+            code,
+            fingerprint: None,
+        })?;
+    }
     if sender {
-        approve(code)?;
         put(
             &mut s,
             &json!({"type":"sender_proof","tag":enc(tag("sender proof")),"signature":enc(sign(&own,transcript.as_bytes())?)}),
@@ -173,8 +265,6 @@ pub fn pair(
             "receiver confirmed",
         )?;
     } else {
-        // Both sides must see the code before waiting for sender approval.
-        approve(code)?;
         let proof = recv(&mut s, "sender_proof", &["tag", "signature"])?;
         check(&proof, "sender proof")?;
         verify(
@@ -191,6 +281,9 @@ pub fn pair(
             &mut s,
             &json!({"type":"receiver_confirmed","tag":enc(tag("receiver confirmed"))}),
         )?;
+    }
+    if let (Some(m), Some(d)) = (mode, &device) {
+        m.store.confirm(d, &id, save)?;
     }
     Ok(Session {
         id: hex::encode(&tag("transfer session")[..16]),

@@ -5,6 +5,8 @@
   <a href="README.md">English</a> · <strong>简体中文</strong>
 </p>
 
+[Windows Rust v0.4](rust/README.md) 支持设备身份和可信设备免码重连。与下方 Python 版互传时，请选择临时模式。
+
 ## 特性
 
 - **开箱即用** — 通过局域网组播自动发现附近设备，核对六位配对码即可直连传文件，无需账号或中心服务器。
